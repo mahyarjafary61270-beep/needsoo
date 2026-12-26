@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Download and verify sing-box (pinned)
+        shell: pwsh
+        run: |
+          $version = "1.11.14"
+          $expectedHash = "5C8A8CF4ADA7E8E2A7DD4520AEB36BCE4CD9FCD697E9A53870C6FD5D40F42DAE"
+          $zipName = "sing-box-$version-windows-amd64.zip"
+          $url = "https://github.com/SagerNet/sing-box/releases/download/v$version/$zipName"
+
+          Invoke-WebRequest -Uri $url -OutFile $zipName
+          $actualHash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualHash -ne $expectedHash) {
+            Write-Error "SHA-256 mismatch for $zipName! Expected: $expectedHash, Actual: $actualHash"
+            exit 1
+          }
+
+          Expand-Archive -Path $zipName -DestinationPath "sing-box-extract" -Force
+          $exe = Get-ChildItem -Path "sing-box-extract" -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "sing-box.exe not found inside archive"
+            exit 1
+          }
+          Copy-Item -Path $exe.FullName -Destination "sing-box.exe" -Force
+
+      - name: Build Phoenix with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onedir `
+            --windowed `
+            --name Phoenix `
+            --icon phoenix.ico `
+            --add-data "phoenix.ico;." `
+            --collect-all flet `
+            --collect-all flet_desktop `
+            phoenix/main.py
+
+          Copy-Item -Path "sing-box.exe" -Destination "dist/Phoenix/sing-box.exe" -Force
+          Copy-Item -Path "phoenix.ico" -Destination "dist/Phoenix/phoenix.ico" -Force
+          Copy-Item -Path "LICENSE" -Destination "dist/Phoenix/LICENSE" -Force
+          Copy-Item -Path "THIRD-PARTY-NOTICES.md" -Destination "dist/Phoenix/THIRD-PARTY-NOTICES.md" -Force
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/Phoenix/*" -DestinationPath "Phoenix-windows-x64.zip" -Force
+
+      - name: Upload Windows package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Phoenix-windows-x64
+          path: Phoenix-windows-x64.zip
+          retention-days: 30

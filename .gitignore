@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Build & Packaging
+build/
+dist/
+*.spec
+*.zip
+
+# Bundled / Runtime Artifacts
+sing-box.exe
+engine/
+logs/
+*.log
+secrets.bin
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
