@@ -1,5 +1,11 @@
 """Minimal entry point for Phoenix (Stage b packaged build verification)."""
 
+import asyncio
+import ctypes
+from pathlib import Path
+import sys
+import traceback
+
 import flet as ft
 
 from phoenix.constants import (
@@ -7,6 +13,7 @@ from phoenix.constants import (
     APP_VERSION,
     ICON_FILE_NAME,
     SING_BOX_VERSION,
+    get_app_root,
     get_asset_path,
     get_sing_box_path,
 )
@@ -80,5 +87,30 @@ def main(page: ft.Page) -> None:
     )
 
 
+def _report_startup_error(exc: BaseException) -> None:
+    """Write startup tracebacks to logs/startup_error.log and show a dialog."""
+    details = traceback.format_exc()
+    try:
+        log_dir = get_app_root() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "startup_error.log").write_text(details, encoding="utf-8")
+    except OSError:
+        pass
+
+    if sys.platform == "win32":
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            f"Phoenix failed to start:\n\n{exc}\n\nSee logs\\startup_error.log for details.",
+            "Phoenix Startup Error",
+            0x10,
+        )
+
+
 if __name__ == "__main__":
-    ft.app(target=main)
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    try:
+        ft.app(target=main)
+    except Exception as err:
+        _report_startup_error(err)
+        sys.exit(1)
