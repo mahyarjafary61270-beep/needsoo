@@ -1,10 +1,9 @@
 """Phoenix Dark UI built with Flet."""
 
-import base64
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
 import threading
-from typing import Callable
 
 import flet as ft
 
@@ -16,9 +15,11 @@ from phoenix.constants import (
     get_app_root,
     get_asset_path,
 )
+from phoenix.diagnostics import build_diagnostics_report
 from phoenix.engine import SingBoxEngine
-from phoenix.net_utils import reset_network, verify_connection
+from phoenix.net_utils import measure_tcp_latency, reset_network, verify_connection
 from phoenix.secrets_store import SecretsStore, SessionData, get_data_dir
+from phoenix.tray import PhoenixTray
 from phoenix.windscribe_api import (
     CaptchaChallenge,
     CaptchaRequiredError,
@@ -66,14 +67,22 @@ class PhoenixApp:
         self.engine_log_path = log_dir / "engine.log"
         self.logger = _setup_app_logger(self.app_log_path)
 
+        prefs = self.store.load_prefs()
+        self.favorites: set[str] = set(prefs.get("favorites", []))
+        self.last_location_id: str | None = prefs.get("last_location_id")
+
         self.session: SessionData | None = self.store.load_session()
         self.locations: list[ProxyLocation] = []
         self.selected_location: ProxyLocation | None = None
         self.search_query = ""
+        self.filter_mode = "all"  # "all" | "favorites"
+        self.sort_mode = "latency"  # "latency" | "name"
+        self.testing_latency = False
         self.status = "Disconnected"
         self.public_ip: str | None = None
         self.warning_text: str | None = None
         self.current_tab = "home"
+        self._quitting = False
 
         self.engine = SingBoxEngine(
             on_unexpected_stop=self._handle_engine_unexpected_stop,
@@ -81,8 +90,17 @@ class PhoenixApp:
             on_restart_exhausted=self._handle_engine_restart_exhausted,
         )
 
+        self.tray = PhoenixTray(
+            on_show=self._show_from_tray,
+            on_toggle_connect=self._toggle_connection,
+            on_reset_network=self._on_reset_network,
+            on_quit=self._quit_from_tray,
+            get_status=lambda: self.status,
+        )
+
         self._configure_page()
         self._build_layout()
+        self.tray.start()
         self.render()
 
         if self.session is not None:
@@ -92,9 +110,10 @@ class PhoenixApp:
         self.page.title = APP_NAME
         self.page.theme_mode = ft.ThemeMode.DARK
         self.page.bgcolor = BG_CANVAS
-        self.page.window.width = 450
-        self.page.window.height = 700
+        self.page.window.width = 460
+        self.page.window.height = 720
         self.page.window.resizable = False
+        self.page.window.prevent_close = True
         self.page.padding = 16
         self.page.on_window_event = self._on_window_event
 
@@ -104,12 +123,29 @@ class PhoenixApp:
 
     def _on_window_event(self, e: ft.WindowEvent) -> None:
         if e.data == "close":
-            self.shutdown()
+            if self._quitting:
+                self.shutdown()
+            else:
+                self.page.window.visible = False
+                self._safe_update()
+
+    def _show_from_tray(self) -> None:
+        self.page.window.visible = True
+        self.page.window.minimized = False
+        self.page.window.to_front()
+        self._safe_update()
+
+    def _quit_from_tray(self) -> None:
+        self._quitting = True
+        self.shutdown()
+        self.page.window.prevent_close = False
+        self.page.window.close()
 
     def shutdown(self) -> None:
-        """Disconnect cleanly and release resources."""
+        """Disconnect cleanly and release tray/engine/API resources."""
         self.logger.info("Shutting down Phoenix...")
         self.engine.stop()
+        self.tray.stop()
         self.api.close()
 
     def _build_layout(self) -> None:
@@ -133,6 +169,7 @@ class PhoenixApp:
                 self.root_container.controls.append(self._build_logs_view())
             else:
                 self.root_container.controls.append(self._build_main_view())
+        self.tray.refresh()
         self._safe_update()
 
     def _build_header(self) -> ft.Control:
@@ -158,17 +195,14 @@ class PhoenixApp:
                 ft.Row(
                     spacing=4,
                     controls=[
-                        ft.TextButton(
-                            "Home",
-                            on_click=lambda _: self._switch_tab("home"),
-                        ),
-                        ft.TextButton(
-                            "Logs",
-                            on_click=lambda _: self._switch_tab("logs"),
-                        ),
-                        ft.TextButton(
-                            "Sign out",
-                            on_click=lambda _: self._sign_out(),
+                        ft.TextButton("Home", on_click=lambda _: self._switch_tab("home")),
+                        ft.TextButton("Logs", on_click=lambda _: self._switch_tab("logs")),
+                        ft.TextButton("Sign out", on_click=lambda _: self._sign_out()),
+                        ft.IconButton(
+                            ft.Icons.POWER_SETTINGS_NEW,
+                            tooltip="Quit Phoenix",
+                            icon_color=TEXT_MUTED,
+                            on_click=lambda _: self._quit_from_tray(),
                         ),
                     ],
                 ),
@@ -354,11 +388,57 @@ class PhoenixApp:
         try:
             locs = self.api.get_locations(self.session)
             self.locations = locs
+            if self.last_location_id:
+                match = next(
+                    (l for l in locs if l.location_id == self.last_location_id),
+                    None,
+                )
+                if match:
+                    self.selected_location = match
             if locs and self.selected_location is None:
                 self.selected_location = locs[0]
             self.render()
+            self._run_latency_tests_async()
         except Exception as exc:
             self.logger.warning("Failed to load locations: %s", exc)
+
+    def _run_latency_tests_async(self) -> None:
+        if self.testing_latency or not self.locations:
+            return
+        self.testing_latency = True
+        self.render()
+
+        def worker() -> None:
+            def probe(loc: ProxyLocation) -> None:
+                loc.latency_ms = measure_tcp_latency(loc.hostname, loc.port, timeout=1.5)
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                list(pool.map(probe, self.locations))
+            self.testing_latency = False
+            self.render()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _get_visible_locations(self) -> list[ProxyLocation]:
+        items = list(self.locations)
+        if self.filter_mode == "favorites":
+            items = [l for l in items if l.location_id in self.favorites]
+        if self.search_query:
+            q = self.search_query.lower()
+            items = [l for l in items if q in l.name.lower()]
+        if self.sort_mode == "latency":
+            items.sort(key=lambda l: (l.latency_ms is None, l.latency_ms or 999999, l.name))
+        else:
+            items.sort(key=lambda l: l.name)
+        return items
+
+    def _toggle_favorite(self, location_id: str) -> None:
+        if location_id in self.favorites:
+            self.favorites.remove(location_id)
+        else:
+            self.favorites.add(location_id)
+        self.store.save_prefs(sorted(self.favorites), self.last_location_id)
+        self.render()
 
     def _build_main_view(self) -> ft.Control:
         status_color = {
@@ -395,24 +475,19 @@ class PhoenixApp:
             )
 
         hero = ft.Container(
-            padding=18,
+            padding=16,
             border_radius=16,
             bgcolor=BG_SURFACE,
             border=ft.border.all(1, BORDER_SUBTLE),
             content=ft.Column(
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=10,
+                spacing=8,
                 controls=[
-                    ft.Text(
-                        self.status,
-                        size=18,
-                        weight=ft.FontWeight.BOLD,
-                        color=status_color,
-                    ),
+                    ft.Text(self.status, size=18, weight=ft.FontWeight.BOLD, color=status_color),
                     ft.Container(
-                        width=108,
-                        height=108,
-                        border_radius=54,
+                        width=104,
+                        height=104,
+                        border_radius=52,
                         gradient=btn_gradient,
                         animate=ft.Animation(300, ft.AnimationCurve.EASE_OUT),
                         shadow=ft.BoxShadow(
@@ -426,7 +501,7 @@ class PhoenixApp:
                             tight=True,
                             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                             controls=[
-                                ft.Icon(ft.Icons.POWER_SETTINGS_NEW, color="#FFFFFF", size=34),
+                                ft.Icon(ft.Icons.POWER_SETTINGS_NEW, color="#FFFFFF", size=32),
                                 ft.Text(
                                     "Disconnect" if is_active else "Connect",
                                     color="#FFFFFF",
@@ -451,27 +526,72 @@ class PhoenixApp:
         )
         controls.append(hero)
 
-        search_field = ft.TextField(
-            hint_text="Search locations...",
-            value=self.search_query,
-            dense=True,
-            border_color=BORDER_SUBTLE,
-            focused_border_color=PHOENIX_ORANGE,
-            on_change=self._on_search_change,
+        controls.append(
+            ft.TextField(
+                hint_text="Search locations...",
+                value=self.search_query,
+                dense=True,
+                border_color=BORDER_SUBTLE,
+                focused_border_color=PHOENIX_ORANGE,
+                on_change=self._on_search_change,
+            )
         )
-        controls.append(search_field)
 
-        filtered = [
-            loc
-            for loc in self.locations
-            if not self.search_query or self.search_query.lower() in loc.name.lower()
-        ]
+        controls.append(
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.Row(
+                        spacing=4,
+                        controls=[
+                            ft.TextButton(
+                                "All",
+                                on_click=lambda _: self._set_filter("all"),
+                            ),
+                            ft.TextButton(
+                                f"Favorites ({len(self.favorites)})",
+                                on_click=lambda _: self._set_filter("favorites"),
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=4,
+                        controls=[
+                            ft.TextButton(
+                                "Sort: Fastest" if self.sort_mode == "latency" else "Sort: A-Z",
+                                on_click=lambda _: self._toggle_sort(),
+                            ),
+                            ft.IconButton(
+                                ft.Icons.SPEED,
+                                tooltip="Test Latency",
+                                icon_color=PHOENIX_ORANGE if not self.testing_latency else TEXT_MUTED,
+                                disabled=self.testing_latency,
+                                on_click=lambda _: self._run_latency_tests_async(),
+                            ),
+                        ],
+                    ),
+                ],
+            )
+        )
+
         loc_list = ft.ListView(expand=True, spacing=6)
-        for loc in filtered:
+        for loc in self._get_visible_locations():
             selected = self.selected_location and self.selected_location.location_id == loc.location_id
+            is_fav = loc.location_id in self.favorites
+            is_last = loc.location_id == self.last_location_id
+
+            if loc.latency_ms is None:
+                lat_text, lat_color = "--", TEXT_MUTED
+            elif loc.latency_ms < 120:
+                lat_text, lat_color = f"{loc.latency_ms} ms", STATUS_GREEN
+            elif loc.latency_ms < 250:
+                lat_text, lat_color = f"{loc.latency_ms} ms", STATUS_AMBER
+            else:
+                lat_text, lat_color = f"{loc.latency_ms} ms", STATUS_RED
+
             loc_list.controls.append(
                 ft.Container(
-                    padding=ft.padding.symmetric(horizontal=12, vertical=10),
+                    padding=ft.padding.symmetric(horizontal=10, vertical=8),
                     border_radius=10,
                     bgcolor="#1E1E2B" if selected else BG_SURFACE,
                     border=ft.border.all(1, PHOENIX_ORANGE if selected else BORDER_SUBTLE),
@@ -479,20 +599,31 @@ class PhoenixApp:
                     content=ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
-                            ft.Text(loc.name, size=13, color=TEXT_PRIMARY, expand=True),
-                            ft.Text("443/TLS", size=11, color=TEXT_MUTED),
+                            ft.Row(
+                                spacing=6,
+                                expand=True,
+                                controls=[
+                                    ft.IconButton(
+                                        ft.Icons.STAR if is_fav else ft.Icons.STAR_BORDER,
+                                        icon_color=PHOENIX_ORANGE if is_fav else TEXT_MUTED,
+                                        icon_size=18,
+                                        on_click=lambda _, lid=loc.location_id: self._toggle_favorite(lid),
+                                    ),
+                                    ft.Text(loc.name, size=13, color=TEXT_PRIMARY, expand=True),
+                                    ft.Text(
+                                        "Last" if is_last else "",
+                                        size=10,
+                                        color=PHOENIX_ORANGE,
+                                    ),
+                                ],
+                            ),
+                            ft.Text(lat_text, size=11, color=lat_color),
                         ],
                     ),
                 )
             )
 
-        controls.append(
-            ft.Container(
-                expand=True,
-                content=loc_list,
-            )
-        )
-
+        controls.append(ft.Container(expand=True, content=loc_list))
         controls.append(
             ft.Row(
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -506,8 +637,15 @@ class PhoenixApp:
                 ],
             )
         )
+        return ft.Column(expand=True, spacing=8, controls=controls)
 
-        return ft.Column(expand=True, spacing=10, controls=controls)
+    def _set_filter(self, mode: str) -> None:
+        self.filter_mode = mode
+        self.render()
+
+    def _toggle_sort(self) -> None:
+        self.sort_mode = "name" if self.sort_mode == "latency" else "latency"
+        self.render()
 
     def _on_search_change(self, e: ft.ControlEvent) -> None:
         self.search_query = e.control.value or ""
@@ -515,6 +653,8 @@ class PhoenixApp:
 
     def _select_location(self, loc: ProxyLocation) -> None:
         self.selected_location = loc
+        self.last_location_id = loc.location_id
+        self.store.save_prefs(sorted(self.favorites), self.last_location_id)
         self.render()
 
     def _toggle_connection(self) -> None:
@@ -553,6 +693,8 @@ class PhoenixApp:
                 if result.verified:
                     self.status = "Protected"
                     self.public_ip = result.public_ip
+                    self.last_location_id = loc.location_id
+                    self.store.save_prefs(sorted(self.favorites), self.last_location_id)
                     self.logger.info("Connected & verified (%s): %s", loc.name, result.public_ip)
                 else:
                     self.engine.stop()
@@ -609,6 +751,19 @@ class PhoenixApp:
         self.logger.info("Network reset: %s", "; ".join(actions))
         self.render()
 
+    def _copy_diagnostics(self) -> None:
+        report = build_diagnostics_report(
+            status=self.status,
+            public_ip=self.public_ip,
+            selected_location=self.selected_location.name if self.selected_location else None,
+            app_log_path=self.app_log_path,
+            engine_log_path=self.engine_log_path,
+        )
+        self.page.set_clipboard(report)
+        self.page.open(
+            ft.SnackBar(ft.Text("Diagnostics copied to clipboard (credentials redacted)."))
+        )
+
     def _build_logs_view(self) -> ft.Control:
         app_text = (
             self.app_log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
@@ -625,17 +780,26 @@ class PhoenixApp:
             spacing=10,
             controls=[
                 ft.Row(
+                    wrap=True,
+                    spacing=8,
                     controls=[
+                        ft.ElevatedButton(
+                            "Copy Diagnostics",
+                            icon=ft.Icons.COPY,
+                            bgcolor=PHOENIX_ORANGE,
+                            color="#FFFFFF",
+                            on_click=lambda _: self._copy_diagnostics(),
+                        ),
                         ft.OutlinedButton(
                             "Reset Network",
                             icon=ft.Icons.REFRESH,
                             on_click=lambda _: self._on_reset_network(),
                         ),
                         ft.OutlinedButton(
-                            "Refresh Logs",
+                            "Refresh",
                             on_click=lambda _: self.render(),
                         ),
-                    ]
+                    ],
                 ),
                 ft.Text("App Log", size=13, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
                 ft.Container(
