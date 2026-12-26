@@ -2,7 +2,7 @@
 
 import asyncio
 import ctypes
-from pathlib import Path
+import multiprocessing
 import sys
 import traceback
 
@@ -17,6 +17,35 @@ from phoenix.constants import (
     get_asset_path,
     get_sing_box_path,
 )
+
+_SINGLE_INSTANCE_MUTEX_NAME = "Local\\PhoenixVPN_SingleInstance_Mutex"
+_ERROR_ALREADY_EXISTS = 183
+_mutex_handle = None
+
+
+def acquire_single_instance_lock() -> bool:
+    """Acquire a Windows named mutex to ensure only one Phoenix instance runs."""
+    global _mutex_handle
+    if sys.platform != "win32":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX_NAME)
+    if not handle:
+        return True
+    last_error = kernel32.GetLastError()
+    if last_error == _ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return False
+    _mutex_handle = handle
+    return True
+
+
+def release_single_instance_lock() -> None:
+    """Release the Windows named mutex on exit."""
+    global _mutex_handle
+    if sys.platform == "win32" and _mutex_handle:
+        ctypes.windll.kernel32.CloseHandle(_mutex_handle)
+        _mutex_handle = None
 
 
 def main(page: ft.Page) -> None:
@@ -106,11 +135,24 @@ def _report_startup_error(exc: BaseException) -> None:
         )
 
 
-if __name__ == "__main__":
+def run_app() -> None:
+    """Run Phoenix with freeze_support and single-instance protection."""
+    multiprocessing.freeze_support()
+
+    if not acquire_single_instance_lock():
+        sys.exit(0)
+
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
     try:
         ft.app(target=main)
     except Exception as err:
         _report_startup_error(err)
         sys.exit(1)
+    finally:
+        release_single_instance_lock()
+
+
+if __name__ == "__main__":
+    run_app()
