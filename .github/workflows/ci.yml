@@ -62,18 +62,7 @@ jobs:
             --hidden-import flet_desktop `
             --product-name "Phoenix" `
             --copyright "Copyright (C) 2026 Mahyar" `
-            run.py `
-            -- `
-            --exclude-module pytest `
-            --exclude-module _pytest `
-            --exclude-module tkinter `
-            --exclude-module _tkinter `
-            --exclude-module unittest `
-            --exclude-module pydoc `
-            --exclude-module doctest `
-            --exclude-module setuptools `
-            --exclude-module pip `
-            --exclude-module wheel
+            run.py
 
           Copy-Item -Path "sing-box.exe" -Destination "dist/Phoenix/sing-box.exe" -Force
           Copy-Item -Path "phoenix.ico" -Destination "dist/Phoenix/phoenix.ico" -Force
